@@ -49,6 +49,7 @@ import {
   buildSettleAndClaimIxs,
   buildUpdatePositionIx,
   checkProgramDeployed,
+  connectBrowserWalletProvider,
   detectBrowserWallets,
   explorerTxUrl,
   fetchAllOnchainPositions,
@@ -476,21 +477,33 @@ export default function App() {
 
   const timeLeft = activeRound ? Math.max(0, activeRound.endTs - nowSec) : 0;
 
-  // Browser Wallet Connect / Disconnect
+  // Browser Wallet Connect / Disconnect (supports Phantom, Solflare, Backpack & cross-bundle PublicKey)
   const handleConnectWallet = async (dw: DetectedWallet) => {
     try {
-      const resp = await dw.provider.connect();
-      const pk = resp.publicKey.toBase58();
-      dw.provider.publicKey = resp.publicKey;
-      setWallet(dw.provider);
+      const pubkey = await connectBrowserWalletProvider(dw.provider);
+      const pk = pubkey.toBase58();
+      const wrapped: BrowserWallet = {
+        name: dw.label,
+        publicKey: pubkey,
+        isConnected: true,
+        connect: () => dw.provider.connect(),
+        disconnect: () => dw.provider.disconnect(),
+        signTransaction: (tx) => dw.provider.signTransaction(tx),
+        signMessage: dw.provider.signMessage
+          ? (msg, display) => dw.provider.signMessage!(msg, display)
+          : undefined,
+      };
+      setWallet(wrapped);
       setWalletLabel(dw.label);
       setWalletPubkey(pk);
-      const bal = await getBalanceSol(resp.publicKey);
-      setWalletBalance(bal);
+      setModal(null);
       showToast(`Connected ${dw.label}: ${pk.slice(0, 4)}..${pk.slice(-4)}`);
+      getBalanceSol(pubkey).then(setWalletBalance).catch(() => setWalletBalance(0));
       refreshChain();
-    } catch {
-      showToast('Wallet connection rejected');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Wallet connection failed';
+      console.error('[Blindly] Wallet connect error:', err);
+      showToast(msg.slice(0, 88));
     }
   };
 

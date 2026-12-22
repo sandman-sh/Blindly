@@ -126,12 +126,17 @@ export function getOrCreateSessionKeypair(): Keypair {
 }
 
 export interface BrowserWallet {
-  name: string;
+  name?: string;
   publicKey: PublicKey | null;
-  connect: () => Promise<{ publicKey: PublicKey }>;
+  isConnected?: boolean;
+  isPhantom?: boolean;
+  isSolflare?: boolean;
+  isBackpack?: boolean;
+  connect: (opts?: { onlyIfTrusted?: boolean }) => Promise<{ publicKey?: PublicKey } | boolean | void>;
   disconnect: () => Promise<void>;
   signTransaction: (tx: Transaction) => Promise<Transaction>;
-  signMessage?: (msg: Uint8Array) => Promise<{ signature: Uint8Array } | Uint8Array>;
+  signMessage?: (msg: Uint8Array, display?: string) => Promise<{ signature: Uint8Array } | Uint8Array>;
+  on?: (event: string, cb: (...args: unknown[]) => void) => void;
 }
 
 export interface DetectedWallet {
@@ -142,25 +147,87 @@ export interface DetectedWallet {
 
 export function detectBrowserWallets(): DetectedWallet[] {
   const out: DetectedWallet[] = [];
+  const seen = new Set<object>();
+  const add = (id: DetectedWallet['id'], label: string, provider?: BrowserWallet | null) => {
+    if (!provider || typeof provider.connect !== 'function' || seen.has(provider)) return;
+    seen.add(provider);
+    out.push({ id, label, provider });
+  };
   const w = window as unknown as {
     phantom?: { solana?: BrowserWallet };
     solflare?: BrowserWallet;
-    backpack?: { solana?: BrowserWallet };
-    solana?: BrowserWallet & { isPhantom?: boolean; isSolflare?: boolean };
+    backpack?: { solana?: BrowserWallet } | BrowserWallet;
+    solana?: BrowserWallet;
   };
-  if (w.phantom?.solana) {
-    out.push({ id: 'phantom', label: 'Phantom', provider: w.phantom.solana });
-  }
-  if (w.solflare) {
-    out.push({ id: 'solflare', label: 'Solflare', provider: w.solflare });
-  }
-  if (w.backpack?.solana) {
-    out.push({ id: 'backpack', label: 'Backpack', provider: w.backpack.solana });
-  }
-  if (out.length === 0 && w.solana) {
-    out.push({ id: 'solana', label: 'Solana Wallet', provider: w.solana });
+  if (w.phantom?.solana) add('phantom', 'Phantom', w.phantom.solana);
+  if (w.solflare) add('solflare', 'Solflare', w.solflare);
+  const bp = w.backpack as { solana?: BrowserWallet } & BrowserWallet | undefined;
+  if (bp?.solana) add('backpack', 'Backpack', bp.solana);
+  else if (bp && typeof bp.connect === 'function') add('backpack', 'Backpack', bp);
+  if (w.solana && out.length === 0) {
+    const label = w.solana.isPhantom
+      ? 'Phantom'
+      : w.solana.isSolflare
+      ? 'Solflare'
+      : w.solana.isBackpack
+      ? 'Backpack'
+      : 'Solana Wallet';
+    add('solana', label, w.solana);
   }
   return out;
+}
+
+// Safely extract and normalize a PublicKey from any Solana browser wallet response
+export function normalizeWalletPublicKey(raw: unknown): PublicKey | null {
+  if (!raw) return null;
+  try {
+    if (typeof raw === 'string') return new PublicKey(raw);
+    const obj = raw as { toBase58?: () => string; toString?: () => string; toBytes?: () => Uint8Array };
+    if (typeof obj.toBase58 === 'function') return new PublicKey(obj.toBase58());
+    if (typeof obj.toBytes === 'function') return new PublicKey(obj.toBytes());
+    if (typeof obj.toString === 'function') {
+      const s = obj.toString();
+      if (s && s !== '[object Object]') return new PublicKey(s);
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+export async function connectBrowserWalletProvider(provider: BrowserWallet): Promise<PublicKey> {
+  // Already connected? Reuse existing key cleanly without failing
+  if (provider.isConnected && provider.publicKey) {
+    const existing = normalizeWalletPublicKey(provider.publicKey);
+    if (existing) return existing;
+  }
+
+  let resp: unknown;
+  try {
+    resp = await provider.connect();
+  } catch (err) {
+    const e = err as { code?: number; message?: string };
+    if (e?.code === 4001) {
+      throw new Error('Connection cancelled in wallet popup');
+    }
+    // Solflare/some providers throw if called twice while pending/connected — check provider.publicKey
+    if (provider.isConnected) {
+      const fallback = normalizeWalletPublicKey(provider.publicKey);
+      if (fallback) return fallback;
+    }
+    throw new Error(e?.message || 'Wallet failed to connect');
+  }
+
+  // Phantom returns { publicKey }; Solflare returns true; Backpack may return void and populate provider.publicKey
+  const fromResp =
+    resp && typeof resp === 'object' && 'publicKey' in resp
+      ? normalizeWalletPublicKey((resp as { publicKey?: unknown }).publicKey)
+      : null;
+  const pk = fromResp || normalizeWalletPublicKey(provider.publicKey);
+  if (!pk) {
+    throw new Error('Wallet connected, but did not return a public key. Unlock wallet and retry.');
+  }
+  return pk;
 }
 
 export async function getBalanceSol(pubkey: PublicKey): Promise<number> {
